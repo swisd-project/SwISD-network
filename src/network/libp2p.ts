@@ -27,9 +27,22 @@ import { SwISDError, BackpressureError } from '../errors.js';
 import type { ModelRegistry } from 'swisd-core/models';
 import { createModelSeederHandler } from '../models/seeder.js';
 
+export type SwISDTransport = 'tcp-mdns' | 'tailscale';
+
 export interface SwISDLibp2pConfig {
   readonly listenPort: number;
-  readonly privateKeyBytes?: Uint8Array; 
+  readonly privateKeyBytes?: Uint8Array;
+  /** Transport selection; default 'tcp-mdns' (GOSPEL D-101). */
+  readonly transport?: SwISDTransport;
+}
+
+/** Resolve and validate the transport selection before any node assembly (GOSPEL D-101). */
+export function assertTransport(config: SwISDLibp2pConfig): SwISDTransport {
+  if (config.transport === undefined) return 'tcp-mdns';
+  if (config.transport !== 'tcp-mdns' && config.transport !== 'tailscale') {
+    throw new SwISDError('ERR_INVALID_STATE', `Unknown transport: ${String(config.transport)}`);
+  }
+  return config.transport;
 }
 
 export interface SwISDNodeDependencies {
