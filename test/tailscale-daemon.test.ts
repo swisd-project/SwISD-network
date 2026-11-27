@@ -51,3 +51,49 @@ test('stop() resets the running state (next ensureRunning re-runs the ladder)', 
   await mgr.ensureRunning();
   assert.equal(cmd.log.filter((entry) => entry === 'login').length, 2);
 });
+
+// ---- A3b concurrency laws ----
+
+test('concurrent ensureRunning calls produce a single ladder run', async () => {
+  const cmd = fakeCommands();
+  const origLogin = cmd.ensureLoggedIn;
+  let loginCalls = 0;
+  cmd.ensureLoggedIn = async () => {
+    loginCalls += 1;
+    await new Promise((r) => setTimeout(r, 20));
+    return origLogin.call(cmd);
+  };
+  const mgr = createDaemonManager(cmd);
+  await Promise.all([mgr.ensureRunning(), mgr.ensureRunning(), mgr.ensureRunning()]);
+  assert.equal(loginCalls, 1);
+  assert.deepEqual(cmd.log.filter((e) => e === 'spawn').length, 1);
+});
+
+test('spawn success + login failure -> retry re-attaches without re-spawning', async () => {
+  const cmd = fakeCommands({ ensureLoggedIn: { backendState: 'NeedsLogin', selfIp: null, onlinePeers: [] } });
+  const mgr = createDaemonManager(cmd);
+  await assert.rejects(mgr.ensureRunning(), (err: unknown) =>
+    err instanceof Error && (err as { code?: string }).code === 'ERR_TAILSCALE_NOT_LOGGED_IN');
+  assert.deepEqual(cmd.log, ['detect', 'bin', 'spawn', 'login']);
+  cmd.ensureLoggedIn = async () => { cmd.log.push('login'); return { backendState: 'Running', selfIp: '100.64.0.9', onlinePeers: [] }; };
+  await mgr.ensureRunning();
+  assert.deepEqual(cmd.log, ['detect', 'bin', 'spawn', 'login', 'login']);
+  assert.deepEqual(cmd.log.filter((e) => e === 'spawn').length, 1);
+});
+
+test('stop() during in-flight ladder: running stays false against the stopped daemon', async () => {
+  const cmd = fakeCommands();
+  const origLogin = cmd.ensureLoggedIn;
+  cmd.ensureLoggedIn = async () => {
+    await new Promise((r) => setTimeout(r, 20));
+    return origLogin.call(cmd);
+  };
+  const mgr = createDaemonManager(cmd);
+  const p = mgr.ensureRunning();
+  await new Promise((r) => setTimeout(r, 5));
+  mgr.stop();
+  await p;
+  // ladder resolved but stop won: next ensureRunning must re-run the whole ladder
+  await mgr.ensureRunning();
+  assert.equal(cmd.log.filter((e) => e === 'spawn').length, 2);
+});
