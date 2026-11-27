@@ -54,6 +54,7 @@ export type SwISDErrorCode =
   | 'ERR_PROVISION_DNS_BIND_FAILED'
   | 'ERR_TAILSCALE_BINARY_MISSING'
   | 'ERR_TAILSCALE_NOT_LOGGED_IN'
+  | 'ERR_TAILSCALE_NOT_READY'
   | 'ERR_UNKNOWN';
 
 export class SwISDError extends Error {

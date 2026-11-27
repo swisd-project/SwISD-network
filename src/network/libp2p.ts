@@ -12,7 +12,7 @@ import { gossipsub, type GossipSub } from '@libp2p/gossipsub';
 import { ping } from '@libp2p/ping';
 import { privateKeyFromProtobuf } from '@libp2p/crypto/keys';
 import { peerIdFromString } from '@libp2p/peer-id';
-import type { PrivateKey, Libp2p, PeerId, Stream } from '@libp2p/interface';
+import type { PrivateKey, Libp2p, PeerId, Stream, PeerInfo } from '@libp2p/interface';
 import { CHUNK_PROTOCOL } from '../models/framing.js';
 import { createHash } from 'node:crypto';
 
@@ -24,6 +24,9 @@ import type { TrustRegistry } from '../peer/index.js';
 import type { ExecutorRegistry } from '../executor/index.js';
 import type { ReputationLog } from '../crdt/index.js';
 import { SwISDError, BackpressureError } from '../errors.js';
+import { TypedEventEmitter } from 'main-event';
+import type { DaemonManager } from './tailscale/daemon.js';
+import { createTailnetDiscovery, type HealthProbe, type TailnetDiscovery } from './tailscale/discovery.js';
 import type { ModelRegistry } from 'swisd-core/models';
 import { createModelSeederHandler } from '../models/seeder.js';
 
@@ -45,6 +48,18 @@ export function assertTransport(config: SwISDLibp2pConfig): SwISDTransport {
   return config.transport;
 }
 
+/** Resolve the listen multiaddrs per transport (D-101; guard per spec §5 error table). */
+export function buildListenAddrs(config: SwISDLibp2pConfig, tailnetIp?: string): string[] {
+  const transport = assertTransport(config);
+  if (transport === 'tailscale') {
+    if (!tailnetIp) {
+      throw new SwISDError('ERR_TAILSCALE_NOT_READY', 'tailscale transport requires a tailnet IP');
+    }
+    return [`/ip4/${tailnetIp}/tcp/${config.listenPort}`];
+  }
+  return [`/ip4/0.0.0.0/tcp/${config.listenPort}`];
+}
+
 export interface SwISDNodeDependencies {
   readonly trustRegistry: TrustRegistry;
   readonly executorRegistry: ExecutorRegistry;
@@ -58,6 +73,8 @@ export interface SwISDNodeDependencies {
   readonly tryConsumeGossipToken: () => boolean;
   readonly modelRegistry: ModelRegistry;
   readonly deliveryRoot: string;
+  /** Required only when transport is 'tailscale' (D-102). The host owns daemon lifecycle; the network owns the law. */
+  readonly tailscale?: { readonly daemon: DaemonManager };
 }
 
 export interface PingService {
@@ -72,6 +89,49 @@ export interface SwISDServiceMap {
 
 export type SwISDNode = Libp2p<SwISDServiceMap>;
 
+const TAILNET_DISCOVERY_PASS_BACKOFF_MS = 10_000;
+
+/**
+ * Bridge the async-iterable tailnet discovery stream (D-104) onto the real
+ * PeerDiscovery interface of @libp2p/interface, which is EVENT-based: a
+ * TypedEventTarget emitting CustomEvent<'peer', PeerInfo>, started as a
+ * Startable service. Our source ENDS its stream on an idle pass, so this
+ * consumer re-enters iteration for the next cycle until stop(), backing off
+ * between passes so an idle tailnet cannot spin on the status endpoint.
+ */
+class TailnetPeerDiscoveryService extends TypedEventEmitter<{ peer: CustomEvent<PeerInfo> }> {
+  private readonly source: TailnetDiscovery;
+  private running = false;
+
+  constructor(source: TailnetDiscovery) {
+    super();
+    this.source = source;
+  }
+
+  async start(): Promise<void> {
+    if (this.running) return;
+    this.running = true;
+    void this.consume();
+  }
+
+  async stop(): Promise<void> {
+    this.running = false;
+    this.source.stop();
+  }
+
+  private async consume(): Promise<void> {
+    while (this.running) {
+      for await (const evt of this.source) {
+        if (!this.running) return;
+        this.dispatchEvent(new CustomEvent('peer', { detail: evt.detail }));
+      }
+      // The pass ended (idle or stopped): re-enter for the next cycle.
+      if (!this.running) return;
+      await new Promise((resolve) => setTimeout(resolve, TAILNET_DISCOVERY_PASS_BACKOFF_MS));
+    }
+  }
+}
+
 export async function createSwISDNode(
   config: SwISDLibp2pConfig,
   deps: SwISDNodeDependencies
@@ -82,15 +142,47 @@ export async function createSwISDNode(
     privateKey = await privateKeyFromProtobuf(config.privateKeyBytes);
   }
 
+  const transport = assertTransport(config);
+  let tailnetIp: string | undefined;
+  let tailnetDiscovery: TailnetDiscovery | undefined;
+
+  if (transport === 'tailscale') {
+    const ts = deps.tailscale;
+    if (!ts) {
+      throw new SwISDError('ERR_TAILSCALE_NOT_READY', 'tailscale transport requires an injected daemon manager');
+    }
+    await ts.daemon.ensureRunning(); // config guard: fails fast before libp2p creation
+    const status = await ts.daemon.status();
+    tailnetIp = status.selfIp ?? undefined;
+    // The /v1/health probe is built here, not injected: the admin surface is the
+    // discovery law's own business (D-104), not a host dependency.
+    const adminProbe: HealthProbe = async (ip) => {
+      const res = await fetch(`http://${ip}:${config.listenPort}/v1/health`);
+      if (!res.ok) throw new Error(`health probe failed: ${res.status}`);
+      return (await res.json()) as { peerId: string; version: string; uptimeMs: number };
+    };
+    tailnetDiscovery = createTailnetDiscovery({
+      listPeers: async () => (await ts.daemon.status()).onlinePeers,
+      probe: adminProbe,
+      listenPort: config.listenPort,
+    });
+  }
+
+  const source = tailnetDiscovery;
+  const peerDiscovery =
+    source === undefined
+      ? [mdns()]
+      : [() => new TailnetPeerDiscoveryService(source)];
+
   const node = await createLibp2p<SwISDServiceMap>({
     privateKey,
     addresses: {
-      listen: [`/ip4/0.0.0.0/tcp/${config.listenPort}`],
+      listen: buildListenAddrs(config, tailnetIp),
     },
     transports: [tcp()],
     connectionEncrypters: [noise()],
     streamMuxers: [yamux()],
-    peerDiscovery: [mdns()],
+    peerDiscovery,
     services: {
       pubsub: gossipsub({
         allowPublishToZeroTopicPeers: true,

@@ -7,3 +7,6 @@ export * from './libp2p.js';
 export * from './bloom.js';
 export * from './discovery.js';
 export * from './health.js';
+export * from './tailscale/daemon.js';
+export * from './tailscale/discovery.js';
+export * from './tailscale/status.js';
