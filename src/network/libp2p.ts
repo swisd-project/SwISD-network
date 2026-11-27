@@ -89,7 +89,12 @@ export interface SwISDServiceMap {
 
 export type SwISDNode = Libp2p<SwISDServiceMap>;
 
-const TAILNET_DISCOVERY_PASS_BACKOFF_MS = 10_000;
+const TAILNET_DISCOVERY_PASS_BACKOFF_DEFAULT_MS = 10_000;
+
+interface TailnetPeerDiscoveryOptions {
+  /** Backoff between discovery passes; overridable for tests. */
+  readonly backoffMs?: number;
+}
 
 /**
  * Bridge the async-iterable tailnet discovery stream (D-104) onto the real
@@ -99,19 +104,22 @@ const TAILNET_DISCOVERY_PASS_BACKOFF_MS = 10_000;
  * consumer re-enters iteration for the next cycle until stop(), backing off
  * between passes so an idle tailnet cannot spin on the status endpoint.
  */
-class TailnetPeerDiscoveryService extends TypedEventEmitter<{ peer: CustomEvent<PeerInfo> }> {
+/** Exported for tests (test/tailscale-discovery-restart.test.ts); production wires it via createSwISDNode. */
+export class TailnetPeerDiscoveryService extends TypedEventEmitter<{ peer: CustomEvent<PeerInfo> }> {
   private readonly source: TailnetDiscovery;
+  private readonly backoffMs: number;
   private running = false;
 
-  constructor(source: TailnetDiscovery) {
+  constructor(source: TailnetDiscovery, options?: TailnetPeerDiscoveryOptions) {
     super();
     this.source = source;
+    this.backoffMs = options?.backoffMs ?? TAILNET_DISCOVERY_PASS_BACKOFF_DEFAULT_MS;
   }
 
   async start(): Promise<void> {
     if (this.running) return;
     this.running = true;
-    void this.consume();
+    void this.consume();  // guarded below: a failed pass degrades for one cycle, not amputated
   }
 
   async stop(): Promise<void> {
@@ -121,13 +129,19 @@ class TailnetPeerDiscoveryService extends TypedEventEmitter<{ peer: CustomEvent<
 
   private async consume(): Promise<void> {
     while (this.running) {
-      for await (const evt of this.source) {
-        if (!this.running) return;
-        this.dispatchEvent(new CustomEvent('peer', { detail: evt.detail }));
+      try {
+        for await (const evt of this.source) {
+          if (!this.running) return;
+          this.dispatchEvent(new CustomEvent('peer', { detail: evt.detail }));
+        }
+      } catch (error) {
+        // Spec §5 error law: a transient daemon failure degrades for one cycle,
+        // it does not kill discovery until node restart.
+        console.warn('[TailnetDiscovery] discovery pass failed; retrying:', error);
       }
-      // The pass ended (idle or stopped): re-enter for the next cycle.
+      // The pass ended (idle, stopped, or failed): re-enter for the next cycle.
       if (!this.running) return;
-      await new Promise((resolve) => setTimeout(resolve, TAILNET_DISCOVERY_PASS_BACKOFF_MS));
+      await new Promise((resolve) => setTimeout(resolve, this.backoffMs));
     }
   }
 }
@@ -229,25 +243,61 @@ export async function createSwISDNode(
   node.services.pubsub.addEventListener('message', (evt) => {
     if (evt.detail.topic !== topic) return;
 
+    // Trust boundary: the transport-authenticated peer is the only identity we honor.
+    // Gossipsub runs StrictSign — incoming messages are SignedMessage with `from`.
+    if (evt.detail.type !== 'signed') {
+      console.warn('[Libp2p] Unsigned gossip message. Dropping.');
+      return;
+    }
+    const fromPeerId = evt.detail.from;
+    const fromPeerIdStr = fromPeerId.toString();
+
     try {
       const textDecoder = new TextDecoder();
-      const jsonString = textDecoder.decode(evt.detail.data);
-      const parsed = JSON.parse(jsonString) as unknown;
+      const parsed = JSON.parse(textDecoder.decode(evt.detail.data)) as unknown;
 
       if (!isValidGossipMessage(parsed)) {
-        console.warn('[Libp2p] Received invalid GossipMessage structure. Dropping.');
+        console.warn(`[Libp2p] Invalid GossipMessage structure from ${fromPeerIdStr}. Dropping.`);
         return;
       }
 
-      handleIncomingGossipMessage(parsed, routerDeps).catch((error) => {
+      // Cryptographic trust boundary: verify the signature over the canonical
+      // (re-serialized) message against the transport peer's own public key.
+      const messageToVerify = {
+        messageId: parsed.messageId,
+        senderPeerId: parsed.senderPeerId,
+        timestamp: parsed.timestamp,
+        ttlBloom: parsed.ttlBloom,
+        payload: parsed.payload,
+      };
+      const payloadString = JSON.stringify(messageToVerify);
+      const hash = createHash('sha256').update(payloadString).digest();
+      const publicKey = fromPeerId.publicKey;
+      if (!publicKey) {
+        console.warn(`[Libp2p] No public key for transport peer ${fromPeerIdStr}. Dropping.`);
+        return;
+      }
+      const verified = publicKey.verify(hash, parsed.signature);
+      if (!verified) {
+        console.warn(`[Libp2p] Signature verification failed for peer ${fromPeerIdStr}. Dropping.`);
+        return;
+      }
+
+      // The transport peer is the effective sender — override the payload field.
+      const authenticatedMessage: GossipMessage<GossipPayload> = {
+        ...parsed,
+        senderPeerId: fromPeerIdStr,
+      };
+
+      handleIncomingGossipMessage(authenticatedMessage, routerDeps).catch((error) => {
         if (error instanceof BackpressureError) {
-          console.debug(`[Libp2p] Backpressure applied: ${error.message}`);
+          console.debug(`[Libp2p] Backpressure: ${error.message}`);
         } else {
-          console.error(`[Libp2p] Critical error in GossipRouter for message ${parsed.messageId}:`, error);
+          console.error(`[Libp2p] GossipRouter error for message ${authenticatedMessage.messageId}:`, error);
         }
       });
     } catch (error) {
-      console.error('[Libp2p] Failed to parse incoming gossip message:', error);
+      console.error(`[Libp2p] Failed to parse gossip message from ${fromPeerIdStr}:`, error);
     }
   });
 
