@@ -97,3 +97,14 @@ test('stop() during in-flight ladder: running stays false against the stopped da
   await mgr.ensureRunning();
   assert.equal(cmd.log.filter((e) => e === 'spawn').length, 2);
 });
+
+test('after stop(), a new ensureRunning converges to running=true (idempotence restored)', async () => {
+  const cmd = fakeCommands();
+  const mgr = createDaemonManager(cmd);
+  await mgr.ensureRunning();
+  mgr.stop();
+  await mgr.ensureRunning(); // re-runs the ladder
+  await mgr.ensureRunning(); // must be idempotent: NO additional ladder calls
+  assert.equal(cmd.log.filter((e) => e === 'login').length, 2);
+  assert.equal(cmd.log.filter((e) => e === 'spawn').length, 2);
+});

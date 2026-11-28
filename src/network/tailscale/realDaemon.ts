@@ -8,6 +8,7 @@ import { SwISDError } from '../../errors.js';
 import { parseTailscaleStatus, type TailscaleStatusView } from './status.js';
 import type { DaemonCommands } from './daemon.js';
 import { promisify } from 'node:util';
+import * as nodeCp from 'node:child_process';
 import * as nodeFs from 'node:fs';
 
 const SYSTEM_SOCKET = '/var/run/tailscale/tailscaled.sock';
@@ -25,11 +26,16 @@ export interface RealDaemonOptions {
   pollIntervalMs?: number;
 }
 
-import * as nodeCp from 'node:child_process';
 export function createRealDaemonCommands(
   options: RealDaemonOptions,
   injected?: Partial<DaemonRuntime>,
 ): DaemonCommands & { getLoginUrl(): Promise<string | null> } {
+  if (injected) {
+    const missing = (['existsSync', 'execFile', 'spawn'] as const).filter((k) => typeof injected[k] !== 'function');
+    if (missing.length > 0) {
+      throw new SwISDError('ERR_INVALID_STATE', `DaemonRuntime injection incomplete: missing ${missing.join(', ')}`);
+    }
+  }
   const rt: DaemonRuntime = {
     existsSync: injected?.existsSync ?? ((path) => nodeFs.existsSync(path)),
     execFile: injected?.execFile ?? ((file, args, o) => promisify(nodeCp.execFile)(file, args, { timeout: o?.timeout, encoding: 'utf8' }) as Promise<{ stdout: string; stderr: string }>),
@@ -78,6 +84,7 @@ export function createRealDaemonCommands(
       const deadline = Date.now() + timeoutMs;
       while (!rt.existsSync(socket)) {
         if (Date.now() > deadline) {
+          if (child.kill) child.kill('SIGTERM'); // same hygiene as stop(): no orphaned child on timeout
           throw new SwISDError('ERR_TAILSCALE_SPAWN_FAILED', `tailscaled socket did not appear within ${timeoutMs}ms`);
         }
         await new Promise((r) => setTimeout(r, pollIntervalMs));
@@ -87,12 +94,10 @@ export function createRealDaemonCommands(
     async ensureLoggedIn(): Promise<TailscaleStatusView> {
       const { stdout } = await rt.execFile('tailscale', tsArgs(['status', '--json']), { timeout: 5_000 });
       const view = parseTailscaleStatus(JSON.parse(stdout));
-      const shouldTriggerLogin =
-        view.backendState !== 'Running' &&
-        !loginTriggered && // exactly one login trigger
-        lastState !== 'Running'; // memo: already-Running daemon needs no login
+      const isRunning = view.backendState === 'Running';
+      if (lastState === 'Running' && !isRunning) loginTriggered = false; // regression re-arms the latch
       lastState = view.backendState;
-      if (shouldTriggerLogin) {
+      if (!isRunning && !loginTriggered) { // exactly one login trigger per armed latch
         loginTriggered = true;
         // fire-and-forget: `login` blocks until auth completes; the wizard polls status instead
         rt.spawn('tailscale', tsArgs(['login']), { detached: true, stdio: 'ignore' }).unref();

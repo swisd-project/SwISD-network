@@ -28,6 +28,7 @@ export function createDaemonManager(commands: DaemonCommands): DaemonManager {
 
   async function ladder(): Promise<void> {
     if (!running) {
+      const stopAtEntry = stopped; // a stop() BEFORE this ladder converges; a stop() DURING it still wins
       if (!spawned) {
         if (!(await commands.isSystemDaemonPresent())) {
           if (!(await commands.binaryPresent())) {
@@ -41,7 +42,7 @@ export function createDaemonManager(commands: DaemonCommands): DaemonManager {
       if (status.backendState !== 'Running') {
         throw new SwISDError('ERR_TAILSCALE_NOT_LOGGED_IN', `Daemon state: ${status.backendState}`);
       }
-      if (!stopped) running = true; // stop() during the ladder wins: no running=true against a stopped daemon
+      if (stopped === stopAtEntry) running = true; // stop() during the ladder wins: no running=true against a stopped daemon
     }
   }
 

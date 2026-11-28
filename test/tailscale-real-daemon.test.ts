@@ -118,3 +118,36 @@ test('stop(): kills the spawned child only when we own it', async () => {
   cmds2.stop(); // attached case: no-op, must not throw
   assert.equal(rt2.spawns.length, 0);
 });
+
+test('spawnUserspace: timeout kills the spawned child before throwing', async () => {
+  const rt = fakeRuntime();
+  let killed: string | undefined;
+  (rt as { spawn: DaemonRuntime['spawn'] }).spawn = (file: string, args: string[]) => {
+    rt.spawns.push({ file, args });
+    return { unref() {}, pid: 1, kill(signal?: string) { killed = signal; return true; } };
+  };
+  const cmds = createRealDaemonCommands({ stateDir: '/tmp/x', timeoutMs: 20, pollIntervalMs: 1 }, rt);
+  await assert.rejects(cmds.spawnUserspace(), (err: unknown) =>
+    err instanceof Error && (err as { code?: string }).code === 'ERR_TAILSCALE_SPAWN_FAILED');
+  assert.equal(killed, 'SIGTERM');
+});
+
+test('ensureLoggedIn: regression from Running re-arms the login latch', async () => {
+  const rt = fakeRuntime();
+  let state = 'Running';
+  (rt as { execFile: DaemonRuntime['execFile'] }).execFile = async (_file: string, args: string[]) => {
+    if (args.includes('status')) return { stdout: JSON.stringify({ BackendState: state, Peer: {} }), stderr: '' };
+    return { stdout: '', stderr: '' };
+  };
+  const cmds = createRealDaemonCommands({ stateDir: '/tmp/x' }, rt);
+  await cmds.ensureLoggedIn(); // Running: no trigger
+  assert.equal(rt.spawns.length, 0);
+  state = 'NeedsLogin';
+  await cmds.ensureLoggedIn(); // first regression: triggers login, latch set
+  assert.equal(rt.spawns.length, 1);
+  state = 'Running';
+  await cmds.ensureLoggedIn();
+  state = 'NeedsLogin';
+  await cmds.ensureLoggedIn(); // regression AFTER having been Running: must trigger again
+  assert.equal(rt.spawns.length, 2);
+});
