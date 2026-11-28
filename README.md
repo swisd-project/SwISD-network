@@ -20,7 +20,7 @@ Swarm brain library: libp2p networking, CRDTs, peer trust, ownership, task routi
 
 - Node >= 22
 - Dependencies: libp2p 3.3.9 + `@libp2p/*` (tcp, mdns, gossipsub, noise, yamux, ping, peer-id, interface), `bonjour-service`.
-- **Build-time prerequisite:** `swisd-core` is a local dependency (`file:../12_swisd-core`). The `12_swisd-core` checkout must sit next to this one, built (`npm run build` there first), before `npm install` / `npm run build` here.
+- **Build-time prerequisite:** `swisd-core` is a local dependency (`file:../SwISD-core`). The `SwISD-core` checkout must sit next to this one, built (`npm run build` there first), before `npm install` / `npm run build` here.
 - TypeScript, strict, NodeNext. Strict ESM.
 
 ## Install / build
@@ -42,6 +42,12 @@ P2P model chunk wire protocol: `/swisd/model/1.1.0` (`src/models/framing.ts`).
 import { createSwISDNode } from 'swisd-network/network';
 import { TrustRegistry } from 'swisd-network/peer';
 ```
+
+## Open to-dos
+
+- Multi-user accounts (currently single keystone conductor only).
+- Per-node trust delegation (currently only the keystone signs trust decisions).
+- Event TTL/compaction for the trust ledger (fine for small ledgers; revisit when ledgers grow).
 
 ## License
 

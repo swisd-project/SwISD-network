@@ -1,5 +1,5 @@
 <!--
-- Path: 13_swisd-network/mcp/BACKLOG.md
+- Path: 12_SwISD-collection/SwISD-network/mcp/BACKLOG.md
 - Description: Work ledger for swisd-network — phases, tasks, state.
 - Input: Owner tasks and completed work.
 - Output: Open and done items with state markers.
