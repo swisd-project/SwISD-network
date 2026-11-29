@@ -44,7 +44,7 @@ export class ReputationLog {
       throw new SwISDError('ERR_CRYPTO_INVALID', `No public key found for author ${event.authorPeerId}`);
     }
 
-    const isValid: boolean = verifyEd25519(signature, dataToVerify, publicKey);
+    const isValid: boolean = verifyEd25519(publicKey, dataToVerify, signature);
     if (!isValid) {
       throw new SwISDError('ERR_CRYPTO_INVALID', `Invalid signature for reputation event ${event.eventId}`);
     }
