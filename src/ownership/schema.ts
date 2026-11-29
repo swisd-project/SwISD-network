@@ -9,6 +9,7 @@
 
 import { type HexString } from 'swisd-core/crypto/hex.js';
 import { LedgerCorruptError } from '../errors.js';
+import { createHash } from 'node:crypto';
 
 export type Ed25519PublicKeyHex = HexString;
 export type Ed25519SignatureHex = HexString;
@@ -96,6 +97,15 @@ function sortKeys(obj: unknown): unknown {
     sortedObj[key] = sortKeys((obj as Record<string, unknown>)[key]);
   }
   return sortedObj;
+}
+
+/**
+ * Deterministic swarm identity: the sha-256 of the canonical founding ledger payload.
+ * Two nodes that hold the same founding ledger derive the same swarm ID and only
+ * mix with matching IDs (mDNS TXT advertisement).
+ */
+export function deriveSwarmId(ledger: OwnershipLedger): string {
+  return `0x${createHash('sha256').update(serializeLedgerPayload(ledger)).digest('hex')}`;
 }
 
 export function isEd25519PublicKeyHex(value: string): value is Ed25519PublicKeyHex {

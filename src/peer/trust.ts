@@ -57,6 +57,21 @@ export class TrustRegistry {
     return true;
   }
 
+  public revokePeer(peerId: string): boolean {
+    const record = this.peers.get(peerId);
+    if (!record || record.state === 'pending') return false;
+
+    const updated: PeerTrustRecord = {
+      ...record,
+      state: 'pending',
+      trustedAt: null,
+    };
+
+    this.peers.set(peerId, updated);
+    console.log(`[TrustRegistry] Peer ${peerId} trust REVOKED. State: PENDING.`);
+    return true;
+  }
+
   public registerPublicKey(peerId: string, publicKey: Uint8Array): void {
     this.publicKeys.set(peerId, publicKey);
   }
