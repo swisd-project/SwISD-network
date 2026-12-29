@@ -1,0 +1,34 @@
+# 1. Relative path: systemd/swisd-network.service
+# 2. Description: Runs the SwISD network layer (mDNS announcer) so a swarmless node is discoverable by the cockpit.
+# 3. Expects: Node 22 at /usr/bin/node, the network dist at /opt/swisd/network, swisd system user.
+# 4. Provides: A hardened mDNS advertiser; the token-guarded Admin API is a future (post-enrollment) wiring.
+# 5. SPDX-License-Identifier: MPL-2.0
+# 6. Copyright (c) 2026 Homahuki GmbH
+
+[Unit]
+Description=SwISD Network Layer (mDNS announcer)
+After=network-online.target swisd-app.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=swisd
+Group=swisd
+WorkingDirectory=/opt/swisd/network
+Environment=NODE_ENV=production
+Environment=SWISD_HOST=192.168.199.20
+Environment=SWISD_PORT=4181
+EnvironmentFile=-/opt/swisd/state/swisd.env
+ExecStart=/usr/bin/node dist/runner.js
+Restart=always
+RestartSec=3
+StandardOutput=journal
+StandardError=journal
+
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths=/opt/swisd/state /opt/swisd/models
+
+[Install]
+WantedBy=multi-user.target

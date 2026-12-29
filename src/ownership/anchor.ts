@@ -1,7 +1,8 @@
 /**
  * 1. Relative path: src/ownership/anchor.ts
- * 2. Description: Worker-side bond anchor: fixed-size keystone bond, offline whitelist cache,
- *    revision monotonicity enforcement, key-rotation verification, and read-only backup blob custody.
+ * 2. Description: Worker-side bond anchor: a collection of fixed-size keystone bonds, offline
+ *    whitelist cache per bond, revision monotonicity enforcement, key-rotation verification, and
+ *    read-only backup blob custody. Node policy is node-local (shared across every bond).
  * 3. Expects: A state directory and signed ledger blobs received from the keystone or trusted peers.
  * 4. Provides: Bond ceremony, ledger verification with downgrade protection, conductor command
  *    authorization against the signed whitelist, and locked/open node policy enforcement.
@@ -9,7 +10,8 @@
  * 6. Copyright (c) 2026 Homahuki GmbH
  */
 
-import { readFile, writeFile, rename, mkdir, access } from 'node:fs/promises';
+import { randomBytes } from 'node:crypto';
+import { readFile, writeFile, rename, mkdir, access, unlink, readdir } from 'node:fs/promises';
 import { join } from 'node:path';
 import { hexToBytes } from 'swisd-core/crypto/hex.js';
 import { verifyEd25519 } from 'swisd-core/crypto/ed25519.js';
@@ -23,6 +25,7 @@ import {
   assertOwnershipLedger,
   isEd25519PublicKeyHex,
 } from './schema.js';
+import { bondId } from './keystone.js';
 import {
   BondMissingError,
   BondSealedError,
@@ -36,149 +39,252 @@ export interface BondAnchorConfig {
   readonly stateDir: string;
 }
 
+/**
+ * Per-bond bond state. The bondId is the map key (0x + sha256(recoveryPhraseHash));
+ * node policy is NOT here — it is node-local and shared across every bond.
+ */
 interface BondStateFile {
   readonly keystonePublicKey: Ed25519PublicKeyHex;
-  readonly nodePolicy: NodePolicy;
   readonly revision: number;
 }
 
 /**
  * The anchor is a security anchor, not a cache: corrupt bond state is LOUD,
  * never silently reset. Missing bond state is the only quiet path (unbonded).
+ *
+ * Multi-bond: the anchor holds a collection of bonds, each with its own bond state
+ * + cached ledger, keyed by a stable bondId. currentBond is the primary (the first
+ * loaded bond) — every no-target method operates on it, so a single-bond cockpit
+ * keeps working. node policy is node-local: one policy for the whole node.
  */
 export class BondAnchor {
   private readonly ownershipDir: string;
-  private readonly bondPath: string;
-  private readonly bondTempPath: string;
-  private readonly cachePath: string;
-  private readonly cacheTempPath: string;
+  // The anchor's bond state + ledger cache live in anchor-bonds/, NOT bonds/.
+  // The keystone owns bonds/ for its ledgers; sharing that dir clobbered each other
+  // (bond-state stub vs full ledger in one <id>.json) and 500'd the whole cockpit.
+  private readonly anchorBondsDir: string;
+  private readonly nodePolicyPath: string;
 
-  private bondState: BondStateFile | null = null;
-  private cachedLedger: OwnershipLedger | null = null;
-  private cachedRaw: string | null = null;
+  private bonds: Map<string, BondStateFile> = new Map();
+  private caches: Map<string, { ledger: OwnershipLedger; raw: string }> = new Map();
+  private primaryBondId: string | null = null;
+  private nodePolicy: NodePolicy = 'open';
 
   constructor(config: BondAnchorConfig) {
     this.ownershipDir = join(config.stateDir, 'ownership');
-    this.bondPath = join(this.ownershipDir, 'bond.json');
-    this.bondTempPath = join(this.ownershipDir, 'bond.json.tmp');
-    this.cachePath = join(this.ownershipDir, 'ledger-cache.json');
-    this.cacheTempPath = join(this.ownershipDir, 'ledger-cache.json.tmp');
+    this.anchorBondsDir = join(this.ownershipDir, 'anchor-bonds');
+    this.nodePolicyPath = join(this.ownershipDir, 'node-policy.json');
   }
 
   public async initialize(): Promise<void> {
     await mkdir(this.ownershipDir, { recursive: true });
+    await mkdir(this.anchorBondsDir, { recursive: true });
 
-    let rawBond: string;
+    // Node policy is node-local: load it once (missing => 'open', unbonded default).
+    // persistNodePolicy writes { policy }; read it back unwrapped, or it would be an
+    // object (and getNodePolicy would return the wrong value on reload).
     try {
-      await access(this.bondPath);
-      rawBond = await readFile(this.bondPath, 'utf-8');
+      const rawPolicy = await readFile(this.nodePolicyPath, 'utf-8');
+      this.nodePolicy = (JSON.parse(rawPolicy) as { policy: NodePolicy }).policy;
+    } catch (err: unknown) {
+      if (!(err instanceof Error && 'code' in err && (err as NodeJS.ErrnoException).code === 'ENOENT')) {
+        throw new LedgerCorruptError('Node policy file is corrupt; refusing to silently reset a security anchor', err);
+      }
+    }
+
+    // Load the anchor-bonds/ collection. A bond is keyed by its stable bondId, so a legacy
+    // bond and its mutated collection copy share one entry — nothing is lost.
+    await this.loadBondsCollection();
+
+    // If the collection is empty but a legacy single bond exists, migrate it into the
+    // collection (and make its node policy node-local) — a pre-collection node keeps
+    // its bond, a collection node never forks a stale bond.json.
+    if (this.bonds.size === 0) {
+      await this.migrateLegacyBond();
+    }
+  }
+
+  /** Read + verify every bond file in the anchor-bonds/ collection. A corrupt or unverified bond is loud. */
+  private async loadBondsCollection(): Promise<void> {
+    let entries: string[];
+    try {
+      entries = await readdir(this.anchorBondsDir);
     } catch (err: unknown) {
       if (err instanceof Error && 'code' in err && (err as NodeJS.ErrnoException).code === 'ENOENT') {
-        return; // Unbonded: legal first-boot state.
+        return; // No collection yet: unbonded, a legal first-boot state.
       }
-      throw new DeliveryFilesystemError(`Failed to read bond anchor at ${this.bondPath}`, err);
+      throw new DeliveryFilesystemError(`Failed to read bond collection at ${this.anchorBondsDir}`, err);
     }
 
-    let parsedBond: unknown;
+    for (const entry of entries) {
+      if (entry.endsWith('.cache') || entry.endsWith('.tmp')) continue;
+      const bondIdKey = entry.replace(/\.json$/, '');
+      await this.loadOneBond(bondIdKey);
+    }
+  }
+
+  private async loadOneBond(id: string): Promise<void> {
+    // Bond state file.
+    let rawBond: string;
     try {
-      parsedBond = JSON.parse(rawBond);
+      rawBond = await readFile(join(this.anchorBondsDir, `${id}.json`), 'utf-8');
     } catch (err: unknown) {
-      throw new LedgerCorruptError('Bond anchor file is not valid JSON', err);
+      if (err instanceof Error && 'code' in err && (err as NodeJS.ErrnoException).code === 'ENOENT') {
+        return; // A cache without its state is the missing path; skip quietly.
+      }
+      throw new DeliveryFilesystemError(`Failed to read bond ${id}`, err);
     }
+    const bondState = this.parseBondState(rawBond, id);
 
-    if (!this.isBondState(parsedBond)) {
-      throw new LedgerCorruptError('Bond anchor file is corrupt; refusing to silently reset a security anchor');
-    }
-    this.bondState = parsedBond;
-
-    let rawCache: string;
-    try {
-      rawCache = await readFile(this.cachePath, 'utf-8');
-    } catch (err: unknown) {
-      throw new LedgerCorruptError('Bond anchor exists but ledger cache is missing', err);
-    }
-
+    // Ledger cache (exact received bytes) — must exist if the bond state does.
+    const rawCache = await this.readCache(id);
     const ledger = this.parseBlob(rawCache);
     this.verifySignature(ledger);
 
-    if (this.bondState.revision > ledger.revision) {
-      throw new LedgerCorruptError('Bond anchor revision is ahead of the ledger cache; state is corrupt');
+    // Monotonicity: bond state must not be ahead of the cached ledger.
+    if (bondState.revision > ledger.revision) {
+      throw new LedgerCorruptError(`Bond ${id} revision is ahead of its ledger cache; state is corrupt`);
     }
-    if (this.bondState.revision === ledger.revision && this.bondState.keystonePublicKey !== ledger.keystonePublicKey) {
-      throw new LedgerCorruptError('Bond anchor disagrees with the ledger cache at the same revision');
+    if (bondState.revision === ledger.revision && bondState.keystonePublicKey !== ledger.keystonePublicKey) {
+      throw new LedgerCorruptError(`Bond ${id} disagrees with its ledger cache at the same revision`);
     }
 
-    // Repair a bond left stale by a crash mid-rotation; policy is node-local and preserved.
+    // Repair a bond left stale by a crash mid-rotation; node policy is node-local, preserved.
     const repaired: BondStateFile = {
       keystonePublicKey: ledger.keystonePublicKey,
-      nodePolicy: this.bondState.nodePolicy,
       revision: ledger.revision,
     };
-    await this.persistBond(repaired);
+    await this.persistBond(repaired, id);
+    await this.persistCache(rawCache, id);
 
-    this.bondState = repaired;
-    this.cachedLedger = ledger;
-    this.cachedRaw = rawCache;
+    this.bonds.set(id, repaired);
+    this.caches.set(id, { ledger, raw: rawCache });
+
+    // The primary is the first loaded bond.
+    if (this.primaryBondId === null) {
+      this.primaryBondId = id;
+    }
   }
 
-  public isBonded(): boolean {
-    return this.bondState !== null && this.cachedLedger !== null;
+  /**
+   * Migrate the legacy single bond (bond.json + ledger-cache.json) into the anchor-bonds/
+   * collection. The legacy bond.json's node policy becomes the node-local policy.
+   * Runs only when the collection is empty and a legacy bond exists, so a collection
+   * node never re-forks a stale bond.json.
+   */
+  private async migrateLegacyBond(): Promise<void> {
+    const legacyBondPath = join(this.ownershipDir, 'bond.json');
+    const legacyCachePath = join(this.ownershipDir, 'ledger-cache.json');
+    let exists = false;
+    try {
+      await access(legacyBondPath);
+      exists = true;
+    } catch (err: unknown) {
+      if (err instanceof Error && 'code' in err && (err as NodeJS.ErrnoException).code !== 'ENOENT') {
+        throw new DeliveryFilesystemError(`Failed to access legacy bond at ${legacyBondPath}`, err);
+      }
+    }
+    if (!exists) return;
+
+    const rawBond = await readFile(legacyBondPath, 'utf-8');
+    const parsedBond = JSON.parse(rawBond) as { keystonePublicKey: string; nodePolicy: string; revision: number };
+    if (!this.isLegacyBondState(parsedBond)) {
+      throw new LedgerCorruptError('Legacy bond anchor file is corrupt; refusing to silently reset a security anchor');
+    }
+    // The legacy node policy becomes the node-local policy (isLegacyBondState validated it).
+    this.nodePolicy = parsedBond.nodePolicy as NodePolicy;
+
+    const rawCache = await readFile(legacyCachePath, 'utf-8');
+    const ledger = this.parseBlob(rawCache);
+    this.verifySignature(ledger);
+
+    const id = bondId(ledger);
+    const repaired: BondStateFile = {
+      keystonePublicKey: ledger.keystonePublicKey,
+      revision: ledger.revision,
+    };
+    await this.persistBond(repaired, id);
+    await this.persistCache(rawCache, id);
+
+    this.bonds.set(id, repaired);
+    this.caches.set(id, { ledger, raw: rawCache });
+    this.primaryBondId = id;
+
+    // Persist the node-local policy, then remove the legacy files (no stale fork).
+    await this.persistNodePolicy(this.nodePolicy);
+    await unlink(legacyBondPath).catch(() => {});
+    await unlink(legacyCachePath).catch(() => {});
   }
 
-  /** Unbonded nodes are 'open' by definition: they must accept initial bonding. */
+  public isBonded(targetBondId?: string): boolean {
+    const id = this.resolve(targetBondId);
+    return id !== null && this.bonds.has(id) && this.caches.has(id);
+  }
+
+  /** Node policy is node-local: one policy for the whole node, not per bond. */
   public getNodePolicy(): NodePolicy {
-    return this.bondState?.nodePolicy ?? 'open';
+    return this.nodePolicy;
   }
 
-  public getBondedKeystoneKey(): Ed25519PublicKeyHex | null {
-    return this.bondState?.keystonePublicKey ?? null;
+  public getBondedKeystoneKey(targetBondId?: string): Ed25519PublicKeyHex | null {
+    const id = this.resolve(targetBondId);
+    return id === null ? null : this.bonds.get(id)?.keystonePublicKey ?? null;
   }
 
-  public getCachedLedger(): OwnershipLedger | null {
-    return this.cachedLedger;
+  public getCachedLedger(targetBondId?: string): OwnershipLedger | null {
+    const id = this.resolve(targetBondId);
+    return id === null ? null : this.caches.get(id)?.ledger ?? null;
   }
 
   /** Exact signed bytes as received. Never re-serialized — this is the peer-side backup artifact. */
-  public getBackupBlob(): LedgerBackupBlob | null {
-    if (this.cachedRaw === null) return null;
-    return new TextEncoder().encode(this.cachedRaw);
+  public getBackupBlob(targetBondId?: string): LedgerBackupBlob | null {
+    const id = this.resolve(targetBondId);
+    const raw = id === null ? null : this.caches.get(id)?.raw ?? null;
+    if (raw === null) return null;
+    return new TextEncoder().encode(raw);
   }
 
-  /** Operator action. Locked nodes refuse (re-)bonding; open nodes accept it. */
+  /** Operator action. Node-local: applies to the whole node, not one bond. */
   public async setNodePolicy(policy: NodePolicy): Promise<void> {
-    if (this.bondState === null) {
-      throw new BondMissingError('Cannot set node policy on an unbonded node');
-    }
-    const next: BondStateFile = { ...this.bondState, nodePolicy: policy };
-    await this.persistBond(next);
-    this.bondState = next;
+    this.nodePolicy = policy;
+    await this.persistNodePolicy(policy);
   }
 
   /**
    * Bonding ceremony. Allowed only while node policy is 'open'.
    * Trust-on-first-use under direct operator action; the ledger's own signature
-   * is verified, and its signer becomes the bonded keystone key.
+   * is verified, and its signer becomes the bonded keystone key for THIS bond.
+   * The bond is keyed by its bondId, so a new bond lands beside the primary
+   * instead of clobbering it.
    */
   public async bond(blobRaw: string, lockAfterBond = true): Promise<OwnershipLedger> {
-    if (this.bondState !== null && this.bondState.nodePolicy === 'locked') {
+    if (this.nodePolicy === 'locked') {
       throw new BondSealedError();
     }
 
     const ledger = this.parseBlob(blobRaw);
     this.verifySignature(ledger);
 
+    const id = bondId(ledger);
     const nextBond: BondStateFile = {
       keystonePublicKey: ledger.keystonePublicKey,
-      nodePolicy: lockAfterBond ? 'locked' : 'open',
       revision: ledger.revision,
     };
 
-    await this.persistCache(blobRaw);
-    await this.persistBond(nextBond);
+    await this.persistCache(blobRaw, id);
+    await this.persistBond(nextBond, id);
 
-    this.bondState = nextBond;
-    this.cachedLedger = ledger;
-    this.cachedRaw = blobRaw;
+    this.bonds.set(id, nextBond);
+    this.caches.set(id, { ledger, raw: blobRaw });
+    // A newly-bonded bond claims the primary slot if the node had none yet.
+    if (this.primaryBondId === null) {
+      this.primaryBondId = id;
+    }
+
+    // Node policy is node-local: bonding a new bond locks (or leaves open) the whole node.
+    if (lockAfterBond) {
+      await this.setNodePolicy('locked');
+    }
     return ledger;
   }
 
@@ -187,26 +293,30 @@ export class BondAnchor {
    * refresh their offline whitelist. Verification order: shape, signature, monotonicity,
    * then signer authority (sitting keystone, or pre-registered successor via succession event).
    * Rotations move the bond anchor forward; stale keys are dead forever after.
+   * The bond is resolved from the blob's bondId, so a newer revision of any bond lands
+   * in the right slot.
    */
   public async verifyAndCacheLedger(blobRaw: string): Promise<OwnershipLedger> {
-    if (this.bondState === null || this.cachedLedger === null) {
-      throw new BondMissingError('Node is unbonded; run the bonding ceremony before ledger ingestion');
-    }
-
     const incoming = this.parseBlob(blobRaw);
     this.verifySignature(incoming);
 
-    const cached = this.cachedLedger;
-    if (incoming.revision <= cached.revision) {
-      throw new StaleRevisionError(incoming.revision, cached.revision);
+    const id = bondId(incoming);
+    const bondState = this.bonds.get(id);
+    const cached = this.caches.get(id);
+    if (bondState === undefined || cached === undefined) {
+      throw new BondMissingError(`No bond ${id} on this node; run the bonding ceremony before ledger ingestion`);
     }
 
-    const bondedKey = this.bondState.keystonePublicKey;
+    if (incoming.revision <= cached.ledger.revision) {
+      throw new StaleRevisionError(incoming.revision, cached.ledger.revision);
+    }
+
+    const bondedKey = bondState.keystonePublicKey;
     const signerIsBonded = incoming.keystonePublicKey === bondedKey;
 
     const successionPath =
-      cached.successorKey !== null &&
-      incoming.keystonePublicKey === cached.successorKey &&
+      cached.ledger.successorKey !== null &&
+      incoming.keystonePublicKey === cached.ledger.successorKey &&
       incoming.event !== null &&
       incoming.event.type === 'succession' &&
       incoming.event.previousKeystone === bondedKey &&
@@ -236,23 +346,23 @@ export class BondAnchor {
 
     const nextBond: BondStateFile = {
       keystonePublicKey: nextBondKey,
-      nodePolicy: this.bondState.nodePolicy,
       revision: incoming.revision,
     };
 
-    await this.persistCache(blobRaw);
-    await this.persistBond(nextBond);
+    await this.persistCache(blobRaw, id);
+    await this.persistBond(nextBond, id);
 
-    this.bondState = nextBond;
-    this.cachedLedger = incoming;
-    this.cachedRaw = blobRaw;
+    this.bonds.set(id, nextBond);
+    this.caches.set(id, { ledger: incoming, raw: blobRaw });
     return incoming;
   }
 
-  /** Whitelist membership against the latest verified ledger. No cache, no authority. */
-  public isConductorAuthorized(publicKey: Ed25519PublicKeyHex): boolean {
-    if (this.cachedLedger === null) return false;
-    return this.cachedLedger.conductors.some(c => c.publicKey === publicKey);
+  /** Whitelist membership against the latest verified ledger of a bond. No cache, no authority. */
+  public isConductorAuthorized(publicKey: Ed25519PublicKeyHex, targetBondId?: string): boolean {
+    const id = this.resolve(targetBondId);
+    const ledger = id === null ? null : this.caches.get(id)?.ledger ?? null;
+    if (ledger === null) return false;
+    return ledger.conductors.some(c => c.publicKey === publicKey);
   }
 
   /**
@@ -262,9 +372,10 @@ export class BondAnchor {
   public verifyCommand(
     signerKey: Ed25519PublicKeyHex,
     signature: Ed25519SignatureHex,
-    payload: Uint8Array
+    payload: Uint8Array,
+    targetBondId?: string
   ): boolean {
-    if (!this.isConductorAuthorized(signerKey)) return false;
+    if (!this.isConductorAuthorized(signerKey, targetBondId)) return false;
     return verifyEd25519(hexToBytes(signerKey), payload, hexToBytes(signature));
   }
 
@@ -290,33 +401,86 @@ export class BondAnchor {
     }
   }
 
+  /** Resolve a target bondId to a held bond, or the primary when omitted. Null if none. */
+  private resolve(targetBondId?: string): string | null {
+    if (targetBondId === undefined) {
+      return this.primaryBondId;
+    }
+    return this.bonds.has(targetBondId) ? targetBondId : null;
+  }
+
+  private parseBondState(rawBond: string, id: string): BondStateFile {
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(rawBond);
+    } catch (err: unknown) {
+      throw new LedgerCorruptError(`Bond ${id} file is not valid JSON`, err);
+    }
+    if (!this.isBondState(parsed)) {
+      throw new LedgerCorruptError(`Bond ${id} file is corrupt; refusing to silently reset a security anchor`);
+    }
+    return parsed;
+  }
+
   private isBondState(data: unknown): data is BondStateFile {
     if (typeof data !== 'object' || data === null) return false;
     const obj = data as Record<string, unknown>;
     return (
       typeof obj.keystonePublicKey === 'string' &&
       isEd25519PublicKeyHex(obj.keystonePublicKey) &&
-      (obj.nodePolicy === 'locked' || obj.nodePolicy === 'open') &&
       typeof obj.revision === 'number' &&
       Number.isInteger(obj.revision) &&
       obj.revision >= 1
     );
   }
 
-  private async persistBond(state: BondStateFile): Promise<void> {
-    await this.atomicWrite(this.bondPath, this.bondTempPath, JSON.stringify(state, null, 2));
+  /** The legacy bond.json carried node policy in-band; the new format does not. */
+  private isLegacyBondState(data: { keystonePublicKey: string; nodePolicy: string; revision: number }): boolean {
+    return (
+      isEd25519PublicKeyHex(data.keystonePublicKey) &&
+      (data.nodePolicy === 'locked' || data.nodePolicy === 'open') &&
+      typeof data.revision === 'number' &&
+      Number.isInteger(data.revision) &&
+      data.revision >= 1
+    );
   }
 
-  private async persistCache(blobRaw: string): Promise<void> {
+  private async persistBond(state: BondStateFile, id: string): Promise<void> {
+    await this.atomicWrite(join(this.anchorBondsDir, `${id}.json`), JSON.stringify(state, null, 2));
+  }
+
+  private async persistCache(blobRaw: string, id: string): Promise<void> {
     // The EXACT received bytes. Re-serialization here would be a doctrine violation.
-    await this.atomicWrite(this.cachePath, this.cacheTempPath, blobRaw);
+    await this.atomicWrite(join(this.anchorBondsDir, `${id}.cache`), blobRaw);
   }
 
-  private async atomicWrite(targetPath: string, tempPath: string, data: string): Promise<void> {
+  private async persistNodePolicy(policy: NodePolicy): Promise<void> {
+    await this.atomicWrite(this.nodePolicyPath, JSON.stringify({ policy }, null, 2));
+  }
+
+  private async readCache(id: string): Promise<string> {
+    try {
+      return await readFile(join(this.anchorBondsDir, `${id}.cache`), 'utf-8');
+    } catch (err: unknown) {
+      if (err instanceof Error && 'code' in err && (err as NodeJS.ErrnoException).code === 'ENOENT') {
+        throw new LedgerCorruptError(`Bond ${id} exists but its ledger cache is missing`);
+      }
+      throw new DeliveryFilesystemError(`Failed to read bond ${id} cache`, err);
+    }
+  }
+
+  // Unique temp name per write: concurrent writers never collide on one shared
+  // ".tmp" — that collision was the ENOENT on the atomic rename.
+  private async atomicWrite(targetPath: string, data: string): Promise<void> {
+    const dir = targetPath.slice(0, targetPath.lastIndexOf('/'));
+    const base = targetPath.slice(dir.length + 1);
+    const tempPath = join(dir, `${base}.${randomBytes(8).toString('hex')}.tmp`);
     try {
       await writeFile(tempPath, data, 'utf-8');
       await rename(tempPath, targetPath);
     } catch (err: unknown) {
+      // Clean up any partially-written temp so a failed write leaves no litter.
+      await unlink(tempPath).catch(() => {});
       throw new DeliveryFilesystemError(`Failed to atomically write ${targetPath}`, err);
     }
   }

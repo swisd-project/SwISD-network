@@ -90,6 +90,7 @@ export class SuccessionCeremony {
 
       const payload: OwnershipLedgerPayload = {
         swarmName: cachedLedger.swarmName,
+        session: cachedLedger.session,
         revision: cachedLedger.revision + 1,
         conductors: cachedLedger.conductors,
         policy: cachedLedger.policy,

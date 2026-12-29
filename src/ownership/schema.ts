@@ -48,6 +48,9 @@ export type LedgerEvent = LedgerTransferEvent | LedgerSuccessionEvent;
 
 export interface OwnershipLedgerPayload {
   readonly swarmName: string;
+  /** Major-session tag the swarm rides in (e.g. "office"). Signed like swarmName when set;
+   *  absent (undefined) = ungrouped — an old-style ledger omits it and serializes as before. */
+  readonly session?: string;
   readonly revision: number;
   readonly conductors: ReadonlyArray<ConductorDevice>;
   readonly policy: NodePolicy;
@@ -75,6 +78,7 @@ export type LedgerBackupBlob = Uint8Array;
 export function serializeLedgerPayload(payload: OwnershipLedgerPayload): Uint8Array {
   const canonical: OwnershipLedgerPayload = {
     swarmName: payload.swarmName,
+    session: payload.session,
     revision: payload.revision,
     conductors: payload.conductors,
     policy: payload.policy,
@@ -130,6 +134,9 @@ export function assertOwnershipLedger(data: unknown): OwnershipLedger {
   if (typeof obj.swarmName !== 'string' || obj.swarmName.length === 0) {
     throw new LedgerCorruptError('Ledger swarmName is missing or empty');
   }
+  if (obj.session !== undefined && typeof obj.session !== 'string') {
+    throw new LedgerCorruptError('Ledger session is not a string');
+  }
   if (typeof obj.revision !== 'number' || !Number.isInteger(obj.revision) || obj.revision < 1) {
     throw new LedgerCorruptError('Ledger revision must be an integer >= 1');
   }
@@ -162,6 +169,7 @@ export function assertOwnershipLedger(data: unknown): OwnershipLedger {
 
   return {
     swarmName: obj.swarmName,
+    session: obj.session,
     revision: obj.revision,
     conductors,
     policy: obj.policy,
