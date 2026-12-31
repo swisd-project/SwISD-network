@@ -34,6 +34,6 @@
 ├── package.json                 # libp2p stack + swisd-core (file:../SwISD-core)
 ├── tsconfig.json
 ├── README.md
-└── mcp/                         # this folder (docs, uncommitted)
+└── mcp/                         # this folder (docs, committed)
     └── specs/                   # design specs; tailscale-transport-design-2026-11-27.md (D-101…D-107 detail home)
 ```

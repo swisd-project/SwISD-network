@@ -15,7 +15,10 @@ State markers (standard §3): `[ ]` open · `[~]` under development · `[x]` don
 - [ ] Trust ledger: event TTL / compaction.
 - [ ] Gossip transport: ledger root exchange over heartbeat — not yet wired.
 
-Pushed to github.com/swisd-project/SwISD-network.
+Pushed to github.com/swisd-project/SwISD-network (main at e3f2d42, in sync with origin/main).
+
+## Shipped work (2026-12, main at e3f2d42, in sync with origin/main)
+- [x] Multi-bond cut + 500 fix: keystone/anchor bonds/ collision → anchor-bonds/ (e3f2d42).
 
 ## Swarm task I/O over libp2p
 - [ ] Define TaskEnvelope + TaskFrame types (tasks/envelope.ts): inline vs CID input, chunk/done/failed frames
